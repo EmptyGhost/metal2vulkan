@@ -1,7 +1,7 @@
 //! The device: one `VkDevice` for every command queue, every guest process and the compositor;
 //! its queues, its memory blocks, its threads, quiesce and teardown.
 
-use crate::arrays::Arrays;
+use crate::arrays::{Arrays, Dummies};
 use crate::block::{Block, Claim};
 use crate::cache::{self, Caches};
 use crate::command::DeviceLoss;
@@ -1837,14 +1837,27 @@ unsafe fn objects(
     // SAFETY: the device is live.
     let made = unsafe { Done::new(device) }.and_then(|mut done| {
         // SAFETY: the device is live, with the floor's features.
-        let arrays = match unsafe { Arrays::new(device, counters, (buffers, planes, inputs)) } {
-            Ok(arrays) => arrays,
+        // iDroid (Mali-G925-Immortalis MC12, #28/#103): the stand-ins for the null descriptors,
+        // where the device enables no `nullDescriptor`.
+        let dummies = match unsafe {
+            Dummies::new(device, capabilities.queue_family, &capabilities.memory)
+        } {
+            Ok(dummies) => dummies,
             Err(error) => {
                 // SAFETY: the completion objects are unused.
                 unsafe { done.destroy(device) };
                 return Err(error);
             }
         };
+        let arrays =
+            match unsafe { Arrays::new(device, counters, (buffers, planes, inputs), dummies) } {
+                Ok(arrays) => arrays,
+                Err(error) => {
+                    // SAFETY: the completion objects are unused.
+                    unsafe { done.destroy(device) };
+                    return Err(error);
+                }
+            };
         let push = [vk::PushConstantRange {
             stage_flags: PUSH_STAGES,
             offset: 0,

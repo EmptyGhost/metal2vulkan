@@ -365,6 +365,10 @@ pub(crate) struct Arrays {
     /// integer texture, as last written: a default, or a sampler the index's owner holds, so a
     /// handle here is never one destroyed. Written under the grants' lock.
     samplers: Mutex<Box<[[vk::Sampler; SAMPLER_ARRAYS as usize]]>>,
+    /// iDroid (Mali-G925-Immortalis MC12, #28/#103): the zero-filled stand-ins for the null
+    /// descriptors, where the device lists no `VK_EXT_robustness2` and enables no
+    /// `nullDescriptor` ([`Dummies`]).
+    dummies: Dummies,
 }
 
 impl Arrays {
@@ -383,10 +387,11 @@ impl Arrays {
         device: &ash::Device,
         counters: &Counters,
         (buffers, planes, inputs): (bool, bool, bool),
+        dummies: Dummies,
     ) -> Result<Arrays, Error> {
         let mut made = Made::default();
         // SAFETY: the caller's contract; what was made is destroyed where a later step fails.
-        let arrays = unsafe { made.make(device, counters, (buffers, planes, inputs)) };
+        let arrays = unsafe { made.make(device, counters, (buffers, planes, inputs), dummies) };
         if arrays.is_err() {
             // SAFETY: nothing else holds what was made.
             unsafe { made.destroy(device, counters) };
@@ -459,7 +464,7 @@ impl Arrays {
             return Ok(Some(set));
         }
         // SAFETY: the caller's contract; the layout is the device's.
-        let (pool, set) = unsafe { make_plane_set(device, layout) }?;
+        let (pool, set) = unsafe { make_plane_set(device, layout, self.dummies.null_sampled()) }?;
         counters.rise(Gauge::SecondPlaneSets);
         *planes = Some((pool, set));
         Ok(Some(set))
@@ -608,7 +613,19 @@ impl Arrays {
     /// The grants' lock is held by a placement or a vacating of the index, and each view is live
     /// and of the device whenever work uses it.
     unsafe fn write_texels(&self, device: &ash::Device, index: u32, views: [vk::BufferView; 2]) {
-        let (uniform, storage) = ([views[0]], [views[1]]);
+        // iDroid (Mali-G925-Immortalis MC12, #28/#103): a null view answers the texel
+        // stand-in, where the device enables no `nullDescriptor`.
+        let uniform_view = if views[0] == vk::BufferView::null() {
+            self.dummies.texel_uniform
+        } else {
+            views[0]
+        };
+        let storage_view = if views[1] == vk::BufferView::null() {
+            self.dummies.texel_storage
+        } else {
+            views[1]
+        };
+        let (uniform, storage) = ([uniform_view], [storage_view]);
         let writes = [
             texel_write(
                 self.set,
@@ -698,8 +715,11 @@ impl Arrays {
     /// The grants' lock is held by a placement or a vacating of the index.
     unsafe fn null_plane(&self, device: &ash::Device, index: u32) {
         if let Some(set) = self.plane_set() {
+            // iDroid (Mali-G925-Immortalis MC12, #28/#103): a null element answers the sampled
+            // stand-in, where the device enables no `nullDescriptor`.
+            let null = (self.dummies.sampled_view, NULL_PLANE.1);
             // SAFETY: the caller's contract; the set is the device's.
-            unsafe { write_plane(device, set, index, NULL_PLANE) };
+            unsafe { write_plane(device, set, index, null) };
         }
     }
 
@@ -722,15 +742,28 @@ impl Arrays {
         second: Option<Sampled>,
     ) {
         let (view, layout) = sampled.unwrap_or((
-            vk::ImageView::null(),
+            self.dummies.sampled_view,
             vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
         ));
+        // iDroid (Mali-G925-Immortalis MC12, #28/#103): a null view answers the sampled
+        // stand-in, where the device enables no `nullDescriptor`.
+        let view = if view == vk::ImageView::null() {
+            self.dummies.sampled_view
+        } else {
+            view
+        };
         let sampled = [vk::DescriptorImageInfo::default()
             .image_view(view)
             .image_layout(layout)];
         let count = 1 + usize::from(storage.is_some());
+        let storage_view = storage.unwrap_or(self.dummies.storage_view);
+        let storage_view = if storage_view == vk::ImageView::null() {
+            self.dummies.storage_view
+        } else {
+            storage_view
+        };
         let storage = [vk::DescriptorImageInfo::default()
-            .image_view(storage.unwrap_or_default())
+            .image_view(storage_view)
             .image_layout(vk::ImageLayout::GENERAL)];
         if let Some(second) = second {
             // SAFETY: the caller's contract.
@@ -765,6 +798,13 @@ impl Arrays {
     ///
     /// As [`Arrays::write_texture`]'s, the grants' lock held for the index's owner.
     unsafe fn write_second(&self, device: &ash::Device, index: u32, (view, layout): Sampled) {
+        // iDroid (Mali-G925-Immortalis MC12, #28/#103): a null view answers the sampled
+        // stand-in, where the device enables no `nullDescriptor`.
+        let view = if view == vk::ImageView::null() {
+            self.dummies.sampled_view
+        } else {
+            view
+        };
         let second = [vk::DescriptorImageInfo::default()
             .image_view(view)
             .image_layout(layout)];
@@ -1000,6 +1040,13 @@ impl Arrays {
         }
         let infos: Vec<vk::DescriptorImageInfo> = (views.iter())
             .map(|&view| {
+                // iDroid (Mali-G925-Immortalis MC12, #28/#103): a null view answers the storage
+                // stand-in, where the device enables no `nullDescriptor`.
+                let view = if view == vk::ImageView::null() {
+                    self.dummies.storage_view
+                } else {
+                    view
+                };
                 vk::DescriptorImageInfo::default()
                     .image_view(view)
                     .image_layout(vk::ImageLayout::GENERAL)
@@ -1088,6 +1135,7 @@ impl Arrays {
         };
         // SAFETY: the caller's contract; destroying set 2's pool frees its set.
         unsafe {
+            self.dummies.destroy(device);
             if let Some((pool, _)) = lock(&self.planes).take() {
                 device.destroy_descriptor_pool(pool, None);
                 counters.fall(Gauge::SecondPlaneSets);
@@ -1119,6 +1167,7 @@ impl Made {
         device: &ash::Device,
         counters: &Counters,
         (buffers, planes, inputs): (bool, bool, bool),
+        dummies: Dummies,
     ) -> Result<Arrays, Error> {
         let bindings = buffer_bindings();
         let first = vk::DescriptorSetLayoutCreateInfo::default().bindings(if buffers {
@@ -1247,7 +1296,7 @@ impl Made {
         let compare = default(true)?;
         self.compare = Some(compare);
         // SAFETY: the set is the device's and no command buffer uses it yet.
-        unsafe { fill(device, set, plain, compare) };
+        unsafe { fill(device, set, plain, compare, &dummies) };
         Ok(Arrays {
             first,
             layout,
@@ -1262,6 +1311,7 @@ impl Made {
             samplers: Mutex::new(
                 vec![[plain, compare, plain]; SAMPLER_ELEMENTS as usize].into_boxed_slice(),
             ),
+            dummies,
         })
     }
 
@@ -1415,6 +1465,7 @@ pub(crate) fn with_inputs_layout<R>(f: impl FnOnce(&vk::DescriptorSetLayoutCreat
 pub(crate) unsafe fn make_plane_set(
     device: &ash::Device,
     layout: vk::DescriptorSetLayout,
+    null: vk::DescriptorImageInfo,
 ) -> Result<(vk::DescriptorPool, vk::DescriptorSet), Error> {
     let sizes = [vk::DescriptorPoolSize {
         ty: vk::DescriptorType::SAMPLED_IMAGE,
@@ -1443,12 +1494,7 @@ pub(crate) unsafe fn make_plane_set(
             });
         }
     };
-    let nulls = vec![
-        vk::DescriptorImageInfo::default()
-            .image_view(NULL_PLANE.0)
-            .image_layout(NULL_PLANE.1);
-        TEXTURES as usize
-    ];
+    let nulls = vec![null; TEXTURES as usize];
     let writes = [write(set, 0, vk::DescriptorType::SAMPLED_IMAGE, &nulls)];
     // SAFETY: the set is new and no command buffer uses it; a null image view is a null
     // descriptor under `nullDescriptor`.
@@ -1485,6 +1531,524 @@ const NULL_PLANE: Sampled = (
     vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
 );
 
+/// iDroid (Mali-G925-Immortalis MC12, #28/#103): the zero-filled stand-ins for the null
+/// descriptors, on a device that lists no `VK_EXT_robustness2` and so enables no
+/// `nullDescriptor`, where a null descriptor's write is the driver's own undefined behaviour —
+/// Mali-G925's driver (r49p1) segfaults on it. Every element no live object owns holds a view of a
+/// zero texel instead: a sampled read answers zeros, as Metal's nil texture does; a storage write
+/// lands in the stand-in's image and drops; a texel read answers zeros from the stand-in's buffer.
+/// The stand-ins answer their own sizes and levels, where a null descriptor answers 0; a Metal
+/// Shading Language program that reads a nil texture's member functions is undefined anyway
+/// (section 6.13.18), and the runtime's answers there are the runtime's, not Metal's.
+pub(crate) struct Dummies {
+    /// The sampled stand-in: a 1x1 zero image, its view, shader-read-only.
+    sampled_image: vk::Image,
+    sampled_memory: vk::DeviceMemory,
+    sampled_view: vk::ImageView,
+    /// The storage stand-in: a 1x1 zero image, its view, general.
+    storage_image: vk::Image,
+    storage_memory: vk::DeviceMemory,
+    storage_view: vk::ImageView,
+    /// The texel stand-in: a zero buffer, its two views.
+    texel_buffer: vk::Buffer,
+    texel_memory: vk::DeviceMemory,
+    texel_uniform: vk::BufferView,
+    texel_storage: vk::BufferView,
+}
+
+/// The texel stand-in's bytes: a nil texture's texels read zeros from it, at any offset within it.
+const TEXEL_DUMMY_BYTES: u64 = 64 * 1024;
+
+impl Dummies {
+    /// iDroid (Mali-G925-Immortalis MC12, #28/#103): makes the stand-ins and fills them with
+    /// zeros, on `device`, whose memory types `memory` answers and whose queue family `family`
+    /// takes graphics and compute.
+    ///
+    /// Err: [`Error::Vulkan`] where a call fails or the device has no host-visible memory for the
+    /// texel stand-in.
+    ///
+    /// # Safety
+    ///
+    /// `device` is live, and `family` is one of its queue families.
+    pub(crate) unsafe fn new(
+        device: &ash::Device,
+        family: u32,
+        memory: &vk::PhysicalDeviceMemoryProperties,
+    ) -> Result<Dummies, Error> {
+        let first = |flags: vk::MemoryPropertyFlags| {
+            (0u32..)
+                .zip(memory.memory_types_as_slice())
+                .find(|(_, kind)| kind.property_flags.contains(flags))
+                .map(|(index, _)| index)
+        };
+        let local = first(vk::MemoryPropertyFlags::DEVICE_LOCAL).unwrap_or(0);
+        let Some(host) =
+            first(vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT)
+        else {
+            return Err(Error::Vulkan {
+                call: "Dummies",
+                result: vk::Result::ERROR_MEMORY_MAP_FAILED,
+            });
+        };
+        let mut dummies = Dummies {
+            sampled_image: vk::Image::null(),
+            sampled_memory: vk::DeviceMemory::null(),
+            sampled_view: vk::ImageView::null(),
+            storage_image: vk::Image::null(),
+            storage_memory: vk::DeviceMemory::null(),
+            storage_view: vk::ImageView::null(),
+            texel_buffer: vk::Buffer::null(),
+            texel_memory: vk::DeviceMemory::null(),
+            texel_uniform: vk::BufferView::null(),
+            texel_storage: vk::BufferView::null(),
+        };
+        let result = unsafe { Self::populate(device, family, local, host, &mut dummies) };
+        match result {
+            Ok(()) => Ok(dummies),
+            Err(error) => {
+                // SAFETY: whatever was made is unused; what was not made is null.
+                unsafe { dummies.destroy(device) };
+                Err(error)
+            }
+        }
+    }
+
+    /// The sampled stand-in's descriptor: its view, shader-read-only.
+    pub(crate) fn null_sampled(&self) -> vk::DescriptorImageInfo {
+        vk::DescriptorImageInfo::default()
+            .image_view(self.sampled_view)
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+    }
+
+    /// The storage stand-in's descriptor: its view, general.
+    pub(crate) fn null_storage(&self) -> vk::DescriptorImageInfo {
+        vk::DescriptorImageInfo::default()
+            .image_view(self.storage_view)
+            .image_layout(vk::ImageLayout::GENERAL)
+    }
+
+    /// Makes every stand-in. Each of `dummies`' fields stays null where its step fails, so
+    /// [`Dummies::destroy`] frees what was made and nothing else.
+    ///
+    /// # Safety
+    ///
+    /// `device` is live, `family` is one of its queue families, `local` and `host` are memory type
+    /// indexes of it, and `dummies`' fields are all null.
+    unsafe fn populate(
+        device: &ash::Device,
+        family: u32,
+        local: u32,
+        host: u32,
+        dummies: &mut Dummies,
+    ) -> Result<(), Error> {
+        let image_info = |format: vk::Format, usage: vk::ImageUsageFlags| {
+            vk::ImageCreateInfo::default()
+                .image_type(vk::ImageType::TYPE_2D)
+                .format(format)
+                .extent(vk::Extent3D {
+                    width: 1,
+                    height: 1,
+                    depth: 1,
+                })
+                .mip_levels(1)
+                .array_layers(1)
+                .samples(vk::SampleCountFlags::TYPE_1)
+                .tiling(vk::ImageTiling::OPTIMAL)
+                .usage(usage)
+                .sharing_mode(vk::SharingMode::EXCLUSIVE)
+                .initial_layout(vk::ImageLayout::UNDEFINED)
+        };
+        // The sampled stand-in: a texel of zeros, sampled.
+        let sampled_info = image_info(
+            vk::Format::R8G8B8A8_UNORM,
+            vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED,
+        );
+        // SAFETY: the device is live.
+        dummies.sampled_image = unsafe { device.create_image(&sampled_info, None) }
+            .map_err(Error::vulkan("vkCreateImage"))?;
+        // SAFETY: the image is the device's.
+        let sampled_size =
+            unsafe { device.get_image_memory_requirements(dummies.sampled_image) }.size;
+        // SAFETY: the device is live.
+        dummies.sampled_memory = unsafe {
+            device.allocate_memory(
+                &vk::MemoryAllocateInfo::default()
+                    .allocation_size(sampled_size)
+                    .memory_type_index(local),
+                None,
+            )
+        }
+        .map_err(Error::vulkan("vkAllocateMemory"))?;
+        // SAFETY: the image and the memory are the device's.
+        unsafe { device.bind_image_memory(dummies.sampled_image, dummies.sampled_memory, 0) }
+            .map_err(Error::vulkan("vkBindImageMemory"))?;
+        // The storage stand-in: a texel of zeros, written and read through.
+        let storage_info = image_info(
+            vk::Format::R32G32B32A32_SFLOAT,
+            vk::ImageUsageFlags::TRANSFER_DST,
+        );
+        // SAFETY: the device is live.
+        dummies.storage_image = unsafe { device.create_image(&storage_info, None) }
+            .map_err(Error::vulkan("vkCreateImage"))?;
+        // SAFETY: the image is the device's.
+        let storage_size =
+            unsafe { device.get_image_memory_requirements(dummies.storage_image) }.size;
+        // SAFETY: the device is live.
+        dummies.storage_memory = unsafe {
+            device.allocate_memory(
+                &vk::MemoryAllocateInfo::default()
+                    .allocation_size(storage_size)
+                    .memory_type_index(local),
+                None,
+            )
+        }
+        .map_err(Error::vulkan("vkAllocateMemory"))?;
+        // SAFETY: the image and the memory are the device's.
+        unsafe { device.bind_image_memory(dummies.storage_image, dummies.storage_memory, 0) }
+            .map_err(Error::vulkan("vkBindImageMemory"))?;
+        let view_info = |image: vk::Image, format: vk::Format| {
+            vk::ImageViewCreateInfo::default()
+                .image(image)
+                .view_type(vk::ImageViewType::TYPE_2D)
+                .format(format)
+                .subresource_range(vk::ImageSubresourceRange {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    base_mip_level: 0,
+                    level_count: 1,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                })
+        };
+        // SAFETY: the image is the device's.
+        dummies.sampled_view = unsafe {
+            device.create_image_view(
+                &view_info(dummies.sampled_image, vk::Format::R8G8B8A8_UNORM),
+                None,
+            )
+        }
+        .map_err(Error::vulkan("vkCreateImageView"))?;
+        // SAFETY: the image is the device's.
+        dummies.storage_view = unsafe {
+            device.create_image_view(
+                &view_info(dummies.storage_image, vk::Format::R32G32B32A32_SFLOAT),
+                None,
+            )
+        }
+        .map_err(Error::vulkan("vkCreateImageView"))?;
+        // The texel stand-in: a host-visible buffer of zeros, never written again, its two views.
+        let buffer_info = vk::BufferCreateInfo::default()
+            .size(TEXEL_DUMMY_BYTES)
+            .usage(
+                vk::BufferUsageFlags::UNIFORM_TEXEL_BUFFER
+                    | vk::BufferUsageFlags::STORAGE_TEXEL_BUFFER,
+            )
+            .sharing_mode(vk::SharingMode::EXCLUSIVE);
+        // SAFETY: the device is live.
+        dummies.texel_buffer = unsafe { device.create_buffer(&buffer_info, None) }
+            .map_err(Error::vulkan("vkCreateBuffer"))?;
+        // SAFETY: the buffer is the device's.
+        let texel_size =
+            unsafe { device.get_buffer_memory_requirements(dummies.texel_buffer) }.size;
+        // SAFETY: the device is live.
+        dummies.texel_memory = unsafe {
+            device.allocate_memory(
+                &vk::MemoryAllocateInfo::default()
+                    .allocation_size(texel_size)
+                    .memory_type_index(host),
+                None,
+            )
+        }
+        .map_err(Error::vulkan("vkAllocateMemory"))?;
+        // SAFETY: the buffer and the memory are the device's.
+        unsafe { device.bind_buffer_memory(dummies.texel_buffer, dummies.texel_memory, 0) }
+            .map_err(Error::vulkan("vkBindBufferMemory"))?;
+        // SAFETY: the memory is the device's, host-visible and coherent.
+        let mapped = unsafe {
+            device.map_memory(
+                dummies.texel_memory,
+                0,
+                TEXEL_DUMMY_BYTES,
+                vk::MemoryMapFlags::empty(),
+            )
+        }
+        .map_err(Error::vulkan("vkMapMemory"))?;
+        // SAFETY: the mapping is the memory's, of its whole.
+        unsafe { std::ptr::write_bytes(mapped as *mut u8, 0, TEXEL_DUMMY_BYTES as usize) };
+        // SAFETY: the buffer is the device's.
+        dummies.texel_uniform = unsafe {
+            device.create_buffer_view(
+                &vk::BufferViewCreateInfo::default()
+                    .buffer(dummies.texel_buffer)
+                    .format(vk::Format::R8G8B8A8_UNORM)
+                    .range(TEXEL_DUMMY_BYTES),
+                None,
+            )
+        }
+        .map_err(Error::vulkan("vkCreateBufferView"))?;
+        // SAFETY: the buffer is the device's.
+        dummies.texel_storage = unsafe {
+            device.create_buffer_view(
+                &vk::BufferViewCreateInfo::default()
+                    .buffer(dummies.texel_buffer)
+                    .format(vk::Format::R32_UINT)
+                    .range(TEXEL_DUMMY_BYTES),
+                None,
+            )
+        }
+        .map_err(Error::vulkan("vkCreateBufferView"))?;
+        // The two images: zeroed and brought to their layouts, in one submit waited on here.
+        // SAFETY: the images are the device's, bound to memory, and no command buffer uses them.
+        unsafe { zero_images(device, family, dummies.sampled_image, dummies.storage_image) }
+    }
+
+    /// Frees every stand-in, where each is made.
+    ///
+    /// # Safety
+    ///
+    /// `device` is live, and no work uses the stand-ins.
+    pub(crate) unsafe fn destroy(&self, device: &ash::Device) {
+        // SAFETY: as above; each is null where it was not made.
+        unsafe {
+            if self.sampled_view != vk::ImageView::null() {
+                device.destroy_image_view(self.sampled_view, None);
+            }
+            if self.sampled_image != vk::Image::null() {
+                device.destroy_image(self.sampled_image, None);
+            }
+            if self.sampled_memory != vk::DeviceMemory::null() {
+                device.free_memory(self.sampled_memory, None);
+            }
+            if self.storage_view != vk::ImageView::null() {
+                device.destroy_image_view(self.storage_view, None);
+            }
+            if self.storage_image != vk::Image::null() {
+                device.destroy_image(self.storage_image, None);
+            }
+            if self.storage_memory != vk::DeviceMemory::null() {
+                device.free_memory(self.storage_memory, None);
+            }
+            if self.texel_uniform != vk::BufferView::null() {
+                device.destroy_buffer_view(self.texel_uniform, None);
+            }
+            if self.texel_storage != vk::BufferView::null() {
+                device.destroy_buffer_view(self.texel_storage, None);
+            }
+            if self.texel_buffer != vk::Buffer::null() {
+                device.destroy_buffer(self.texel_buffer, None);
+            }
+            if self.texel_memory != vk::DeviceMemory::null() {
+                device.free_memory(self.texel_memory, None);
+            }
+        }
+    }
+}
+
+/// iDroid (Mali-G925-Immortalis MC12, #28/#103): zeroes the two stand-in images and brings them to
+/// the layouts every sampled read and every storage write takes, in one command buffer submitted
+/// and waited on here.
+///
+/// # Safety
+///
+/// `device` is live, `family` is one of its queue families, and both images are live, bound to
+/// memory, and used by no command buffer.
+unsafe fn zero_images(
+    device: &ash::Device,
+    family: u32,
+    sampled_image: vk::Image,
+    storage_image: vk::Image,
+) -> Result<(), Error> {
+    // SAFETY: the device is live.
+    let pool = unsafe {
+        device.create_command_pool(
+            &vk::CommandPoolCreateInfo::default().queue_family_index(family),
+            None,
+        )
+    }
+    .map_err(Error::vulkan("vkCreateCommandPool"))?;
+    // SAFETY: the device is live, the pool is its.
+    let command = match unsafe {
+        device.allocate_command_buffers(
+            &vk::CommandBufferAllocateInfo::default()
+                .command_pool(pool)
+                .level(vk::CommandBufferLevel::PRIMARY)
+                .command_buffer_count(1),
+        )
+    } {
+        Ok(mut commands) => commands.remove(0),
+        Err(result) => {
+            // SAFETY: nothing used the pool.
+            unsafe { device.destroy_command_pool(pool, None) };
+            return Err(Error::Vulkan {
+                call: "vkAllocateCommandBuffers",
+                result,
+            });
+        }
+    };
+    let range = vk::ImageSubresourceRange {
+        aspect_mask: vk::ImageAspectFlags::COLOR,
+        base_mip_level: 0,
+        level_count: 1,
+        base_array_layer: 0,
+        layer_count: 1,
+    };
+    let barrier = |image: vk::Image, old: vk::ImageLayout, new: vk::ImageLayout| {
+        vk::ImageMemoryBarrier::default()
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .old_layout(old)
+            .new_layout(new)
+            .image(image)
+            .subresource_range(range)
+    };
+    // SAFETY: the command buffer is the device's, from its pool.
+    if let Err(result) = unsafe {
+        device.begin_command_buffer(
+            command,
+            &vk::CommandBufferBeginInfo::default()
+                .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+        )
+    } {
+        // SAFETY: nothing used the command buffer or the pool.
+        unsafe {
+            device.free_command_buffers(pool, &[command]);
+            device.destroy_command_pool(pool, None);
+        }
+        return Err(Error::Vulkan {
+            call: "vkBeginCommandBuffer",
+            result,
+        });
+    }
+    let to_transfer = [
+        barrier(
+            sampled_image,
+            vk::ImageLayout::UNDEFINED,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+        ),
+        barrier(
+            storage_image,
+            vk::ImageLayout::UNDEFINED,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+        )
+        .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE),
+    ];
+    // SAFETY: the command buffer is the device's, no work uses the images.
+    unsafe {
+        device.cmd_pipeline_barrier(
+            command,
+            vk::PipelineStageFlags::ALL_COMMANDS,
+            vk::PipelineStageFlags::ALL_COMMANDS,
+            vk::DependencyFlags::empty(),
+            &[],
+            &[],
+            &to_transfer,
+        );
+    }
+    let zero = vk::ClearColorValue { float32: [0.0; 4] };
+    // SAFETY: both images are in the transfer destination layout.
+    unsafe {
+        device.cmd_clear_color_image(
+            command,
+            sampled_image,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            &zero,
+            &[range],
+        );
+        device.cmd_clear_color_image(
+            command,
+            storage_image,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            &zero,
+            &[range],
+        );
+    }
+    let home = [
+        barrier(
+            sampled_image,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+        )
+        .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+        .dst_access_mask(
+            vk::AccessFlags::SHADER_READ
+                | vk::AccessFlags::SHADER_WRITE
+                | vk::AccessFlags::TRANSFER_READ
+                | vk::AccessFlags::TRANSFER_WRITE,
+        ),
+        barrier(
+            storage_image,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            vk::ImageLayout::GENERAL,
+        )
+        .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+        .dst_access_mask(
+            vk::AccessFlags::SHADER_READ
+                | vk::AccessFlags::SHADER_WRITE
+                | vk::AccessFlags::TRANSFER_READ
+                | vk::AccessFlags::TRANSFER_WRITE,
+        ),
+    ];
+    // SAFETY: the command buffer is the device's, the clears wrote the images.
+    unsafe {
+        device.cmd_pipeline_barrier(
+            command,
+            vk::PipelineStageFlags::ALL_COMMANDS,
+            vk::PipelineStageFlags::ALL_COMMANDS,
+            vk::DependencyFlags::empty(),
+            &[],
+            &[],
+            &home,
+        );
+    }
+    // SAFETY: the command buffer is the device's, begun and recorded.
+    if let Err(result) = unsafe { device.end_command_buffer(command) } {
+        // SAFETY: nothing used the command buffer or the pool.
+        unsafe {
+            device.free_command_buffers(pool, &[command]);
+            device.destroy_command_pool(pool, None);
+        }
+        return Err(Error::Vulkan {
+            call: "vkEndCommandBuffer",
+            result,
+        });
+    }
+    // SAFETY: the device is live, the family is its.
+    let queue = unsafe { device.get_device_queue(family, 0) };
+    // SAFETY: the device is live.
+    let fence = match unsafe { device.create_fence(&vk::FenceCreateInfo::default(), None) } {
+        Ok(fence) => fence,
+        Err(result) => {
+            // SAFETY: nothing used the command buffer or the pool.
+            unsafe {
+                device.free_command_buffers(pool, &[command]);
+                device.destroy_command_pool(pool, None);
+            }
+            return Err(Error::Vulkan {
+                call: "vkCreateFence",
+                result,
+            });
+        }
+    };
+    // SAFETY: the command buffer ended, the queue is the device's, the fence is its.
+    let submit = unsafe {
+        device.queue_submit(
+            queue,
+            &[vk::SubmitInfo::default().command_buffers(&[command])],
+            fence,
+        )
+    };
+    if submit.is_ok() {
+        // SAFETY: the submit took the fence.
+        unsafe { device.wait_for_fences(&[fence], true, u64::MAX) }.ok();
+    }
+    // SAFETY: nothing uses the fence, the command buffer or the pool again.
+    unsafe {
+        device.destroy_fence(fence, None);
+        device.free_command_buffers(pool, &[command]);
+        device.destroy_command_pool(pool, None);
+    }
+    submit.map_err(Error::vulkan("vkQueueSubmit"))
+}
+
 /// The elements of each binding of set 1's layout, by [`BINDINGS`]: theirs, the sampled-texture
 /// array's [`SAMPLED_ELEMENTS`], the storage-texture array's level elements past its textures,
 /// each sampler array's [`SAMPLER_ELEMENTS`], its variant elements past the [`SAMPLERS`] a
@@ -1513,21 +2077,16 @@ unsafe fn fill(
     set: vk::DescriptorSet,
     plain: vk::Sampler,
     compare: vk::Sampler,
+    dummies: &Dummies,
 ) {
-    let sampled = vec![
-        vk::DescriptorImageInfo::default()
-            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
-        SAMPLED_ELEMENTS as usize
-    ];
-    let storage = vec![
-        vk::DescriptorImageInfo::default().image_layout(vk::ImageLayout::GENERAL);
-        (TEXTURES + LEVEL_ELEMENTS) as usize
-    ];
+    let sampled = vec![dummies.null_sampled(); SAMPLED_ELEMENTS as usize];
+    let storage = vec![dummies.null_storage(); (TEXTURES + LEVEL_ELEMENTS) as usize];
     let samplers = |sampler| {
         vec![vk::DescriptorImageInfo::default().sampler(sampler); SAMPLER_ELEMENTS as usize]
     };
     let (plains, compares) = (samplers(plain), samplers(compare));
-    let texels = vec![vk::BufferView::null(); TEXTURES as usize];
+    let texels_uniform = vec![dummies.texel_uniform; TEXTURES as usize];
+    let texels_storage = vec![dummies.texel_storage; TEXTURES as usize];
     let writes = [
         write(
             set,
@@ -1563,13 +2122,13 @@ unsafe fn fill(
             set,
             UNIFORM_TEXELS_BINDING,
             vk::DescriptorType::UNIFORM_TEXEL_BUFFER,
-            &texels,
+            &texels_uniform,
         ),
         texel_write(
             set,
             STORAGE_TEXELS_BINDING,
             vk::DescriptorType::STORAGE_TEXEL_BUFFER,
-            &texels,
+            &texels_storage,
         ),
     ];
     // SAFETY: the caller's contract; a null image or buffer view is a null descriptor under
