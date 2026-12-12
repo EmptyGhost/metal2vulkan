@@ -724,10 +724,14 @@ impl Device {
             .push_next(&mut vulkan11)
             .push_next(&mut vulkan12)
             .push_next(&mut vulkan13)
-            .push_next(&mut robustness2)
             .push_next(&mut line_rasterization);
         // An optional extension's structure goes in only where the extension is enabled.
         let enabled = |name: &std::ffi::CStr| capabilities.extensions.contains(&name);
+        // iDroid (Mali-G925-Immortalis MC12, #28/#103): robustness2's structure joins them,
+        // for a device that lists no VK_EXT_robustness2.
+        if enabled(ash::ext::robustness2::NAME) {
+            features = features.push_next(&mut robustness2);
+        }
         if enabled(ash::khr::shader_maximal_reconvergence::NAME) {
             features = features.push_next(&mut maximal_reconvergence);
         }

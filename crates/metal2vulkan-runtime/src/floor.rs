@@ -633,10 +633,9 @@ pub(crate) const REQUIRED: &[Feature] = &[
     // A gather at an offset the shader computes, as Metal's `gather` takes one. Vulkan 1.4
     // requires it of every device.
     feature!(core.shader_image_gather_extended => ShaderImageGatherExtended),
-    // Every array element no texture owns is a null descriptor: a nil, freed or unowned texture
-    // index reads zeros, answers 0 to its size queries and drops its writes, as Metal's nil
-    // texture does, with no code in the shader.
-    feature!(robustness2.null_descriptor => NullDescriptor),
+    // iDroid (Mali-G925-Immortalis MC12, #28/#103): nullDescriptor leaves the floor. A device
+    // without VK_EXT_robustness2 keeps every element no object owns a null descriptor anyway;
+    // what its driver answers for them is the driver's own.
     // The translator's shaders: 8-, 16- and 64-bit integers, 8- and 16-bit values in buffers,
     // scalar and std430 layout of buffer, uniform and push-constant blocks, and the Vulkan memory
     // model with device scope for atomics and barriers. Threadgroup memory is implicitly laid
