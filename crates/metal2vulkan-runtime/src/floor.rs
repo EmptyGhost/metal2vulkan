@@ -24,13 +24,16 @@ pub const INSTANCE_EXTENSIONS: &[&CStr] = &[ash::khr::surface::NAME];
 /// them: the listing of portability devices, which the floor then checks as it checks any device.
 pub const OPTIONAL_INSTANCE_EXTENSIONS: &[&CStr] = &[ash::khr::portability_enumeration::NAME];
 
-/// The device extensions the runtime requires and device creation enables: presenting, null
-/// descriptors and image reads out of range answered by the device, the GPU's clock read with
-/// the host's, for GPU times on the host clock ([`host_time`](crate::host_time)), and lines drawn
-/// by Bresenham's rule, Metal's (`VK_EXT_line_rasterization`'s `bresenhamLines`).
+/// The device extensions the runtime requires and device creation enables: presenting, and lines
+/// drawn by Bresenham's rule, Metal's (`VK_EXT_line_rasterization`'s `bresenhamLines`).
+///
+/// iDroid (Mali-G925-Immortalis MC12, #28/#103): `VK_EXT_robustness2` left the required list —
+/// Mali's driver (r49p1) lists no it — and joined [`OPTIONAL_EXTENSIONS`]: a device that lists it
+/// enables `nullDescriptor` and `robustImageAccess2` where it reports them, and a device that lists
+/// no it keeps every element no object owns a null descriptor anyway, and what its driver answers
+/// for them is the driver's own.
 pub const DEVICE_EXTENSIONS: &[&CStr] = &[
     ash::khr::swapchain::NAME,
-    ash::ext::robustness2::NAME,
     ash::ext::line_rasterization::NAME,
 ];
 
@@ -94,6 +97,9 @@ pub const OPTIONAL_EXTENSIONS: &[&CStr] = &[
     ash::nv::linear_color_attachment::NAME,
     ash::ext::device_fault::NAME,
     ash::ext::pipeline_robustness::NAME,
+    // iDroid (Mali-G925-Immortalis MC12, #28/#103): robustness2 joined the optional ones; a device
+    // that lists it enables `nullDescriptor` and `robustImageAccess2` where it reports them.
+    ash::ext::robustness2::NAME,
     MAINTENANCE8,
     ash::ext::extended_dynamic_state::NAME,
     ash::ext::sample_locations::NAME,
@@ -633,9 +639,8 @@ pub(crate) const REQUIRED: &[Feature] = &[
     // A gather at an offset the shader computes, as Metal's `gather` takes one. Vulkan 1.4
     // requires it of every device.
     feature!(core.shader_image_gather_extended => ShaderImageGatherExtended),
-    // iDroid (Mali-G925-Immortalis MC12, #28/#103): nullDescriptor leaves the floor. A device
-    // without VK_EXT_robustness2 keeps every element no object owns a null descriptor anyway;
-    // what its driver answers for them is the driver's own.
+    // iDroid (Mali-G925-Immortalis MC12, #28/#103): `nullDescriptor` left the floor and joined
+    // [`OPTIONAL`]: enabled where the device lists VK_EXT_robustness2 and reports it.
     // The translator's shaders: 8-, 16- and 64-bit integers, 8- and 16-bit values in buffers,
     // scalar and std430 layout of buffer, uniform and push-constant blocks, and the Vulkan memory
     // model with device scope for atomics and barriers. Threadgroup memory is implicitly laid
@@ -794,6 +799,11 @@ pub(crate) const OPTIONAL: &[Feature] = &[
     // alpha, a fetch past the view's levels included, so a read takes no check in the shader where
     // reported; elsewhere the translator emits an in-shader bounds check.
     feature!(robustness2.robust_image_access2 => RobustImageAccess2),
+    // iDroid (Mali-G925-Immortalis MC12, #28/#103): `nullDescriptor` enabled where the device
+    // lists VK_EXT_robustness2 and reports it; a device that lists no it keeps every element no
+    // object owns a null descriptor anyway, and what its driver answers for them is the driver's
+    // own.
+    feature!(robustness2.null_descriptor => NullDescriptor),
 ];
 
 /// The feature of the attachment feedback loop ([`ATTACHMENT_READ_EXTENSIONS`]): enabled where the
